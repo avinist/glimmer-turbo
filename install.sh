@@ -1,11 +1,20 @@
 #!/usr/bin/env bash
 # Build the patched llama.cpp and download the model. Safe to run again: finished steps are skipped.
 #   ./install.sh               everything
+#   ./install.sh --abliterate  also build the optional rank-1 abliteration LoRA (abliteration-r1.gguf)
 #   ./install.sh --build-only  no model download
-# env: MODELS=<folder for the two model files>  JOBS=<build jobs>  NVCC=<path to nvcc>
+# env: MODELS=<folder for the two model files>  JOBS=<build jobs>  NVCC=<path to nvcc>  ABLITERATE=1
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"; . ./versions.env
 MODELS=${MODELS:-$PWD/models}; JOBS=${JOBS:-$(( $(nproc) > 8 ? 8 : $(nproc) ))}
+BUILD_ONLY=0; ABLITERATE=${ABLITERATE:-0}
+for arg in "$@"; do
+  case "$arg" in
+    --build-only) BUILD_ONLY=1 ;;
+    --abliterate) ABLITERATE=1 ;;
+    *) echo "unknown option: $arg" >&2; exit 1 ;;
+  esac
+done
 die() { echo "error: $*" >&2; exit 1; }
 
 for c in git cmake curl sha256sum c++ nvidia-smi; do command -v "$c" >/dev/null || die "'$c' is missing, install it first"; done
@@ -40,16 +49,24 @@ echo "== building with $JOBS jobs (the CUDA kernels take 5 to 20 minutes the fir
 cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="$arch" -DCMAKE_CUDA_COMPILER="$NVCC" > build.log 2>&1 || { tail -20 build.log; die "configure failed, see build.log"; }
 cmake --build llama.cpp/build -j "$JOBS" --target llama-server >> build.log 2>&1 || { grep -iE 'error' build.log | tail -20; die "build failed, see build.log"; }
 
-get() { # <file> <sha256>
+get() { # <file> <sha256> [url]
+  local url=${3:-$HF_BASE/$1}
   if [[ ! -f $MODELS/$1 ]]; then
     echo "== downloading $1"
-    curl -fL --retry 5 -C - -o "$MODELS/$1.part" "$HF_BASE/$1"
+    curl -fL --retry 5 -C - -o "$MODELS/$1.part" "$url"
     echo "== checking $1"; echo "$2  $MODELS/$1.part" | sha256sum -c --quiet || die "$1.part is damaged, delete it and run this again"
     mv "$MODELS/$1.part" "$MODELS/$1"
   fi
 }
-if [[ ${1:-} != --build-only ]]; then
+if (( BUILD_ONLY == 0 )); then
   mkdir -p "$MODELS"; echo "== model files in $MODELS (17.6 GB; license and usage policy: huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)"
   get "$TARGET" "$TARGET_SHA"; get "$DRAFT" "$DRAFT_SHA"
+  if (( ABLITERATE != 0 )) && [[ ! -f $MODELS/$LORA_FILE ]]; then
+    get "$EDIT_FILE" "$EDIT_SHA" "$EDIT_URL"
+    command -v python3 >/dev/null || die "python3 is required for --abliterate"
+    python3 -c "import numpy" 2>/dev/null || die "numpy is required for --abliterate (pip install numpy), or download prebuilt $LORA_FILE from huggingface.co/avinist/Muse-Glimmer-1.5-30B-abliterated-glimmer-turbo-lora"
+    echo "== generating rank-1 abliteration LoRA: $MODELS/$LORA_FILE"
+    python3 tools/make_abliteration_lora.py --gguf "$MODELS/$TARGET" --edit "$MODELS/$EDIT_FILE" --out "$MODELS/$LORA_FILE"
+  fi
 fi
 echo "done. Start it with ./run.sh"

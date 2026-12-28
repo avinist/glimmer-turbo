@@ -1,5 +1,13 @@
 # glimmer-turbo
 
+> **Fork note (`avinist/glimmer-turbo`):** Adds optional support for applying the
+> [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
+> directional ablation (`abliteration_edit.safetensors`, recipe `rmean28_s1.0`) as a **7.43 MiB rank-1 F32 GGUF LoRA**
+> on top of Meta's official INT4 GGUF — keeping uniform `Q4_U` blocks intact with zero re-quantization.
+> Upstream patches are untouched. Prebuilt adapter:
+> [`avinist/Muse-Glimmer-1.5-30B-abliterated-glimmer-turbo-lora`](https://huggingface.co/avinist/Muse-Glimmer-1.5-30B-abliterated-glimmer-turbo-lora).
+> See [Rank-1 abliteration LoRA](#rank-1-abliteration-lora-fork-addition) below.
+
 [![Sponsor](https://img.shields.io/badge/Sponsor-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/NevermindNilas)
 
 Muse Glimmer 1.5 30B on one 24 GB NVIDIA card, 1.7 to 2.1 times as fast as stock llama.cpp, with less VRAM and without
@@ -130,7 +138,10 @@ Already have the two model files? `MODELS=/path/to/folder ./install.sh`, and the
 | setting | default | meaning |
 |---|---|---|
 | `CTX` | 262144 | context size. 524288 also fits in 24 GB (about 19.5 GB for the server). Lower it if VRAM is short |
+| `HOST` | 127.0.0.1 | bind address passed to `llama-server` |
 | `PORT` | 8080 | |
+| `LORA` | not set | path to a `.gguf` LoRA adapter passed via `--lora` |
+| `ABLITERATE` | 0 | 1 auto-loads `$MODELS/abliteration-r1.gguf` (built by `./install.sh --abliterate`) |
 | `TREE` | 1 | 0 uses a plain chain of drafts instead of a tree |
 | `MODELS` | `./models` | folder of the model files |
 | `GLIMMER_ATTN_W8` | 0 | 1 uses a different attention schedule (by ApatheticMioz), same output. It does nothing below about 7,000 tokens of context. Measured 1 to 4 % faster on two other RTX 3090s and 2 to 6 % slower on mine, so try both |
@@ -148,6 +159,58 @@ helps on the same day, because the system prompt holds the date.
 
 Anything else goes to llama-server, for example `./run.sh --lora adapter.gguf --host 0.0.0.0`. There is no password by
 default, so add `--api-key` before opening it to a network.
+
+### Rank-1 abliteration LoRA (fork addition)
+
+Standard `Q4_K_M` re-quantizations of BF16 uncensored weights break the uniform 256-weight `Q4_K` blocks required by
+`GGML_TYPE_Q4_U`, causing `glimmer-turbo` to silently fall back to slower stock `Q4_K`.
+
+Instead, this fork converts `abliteration_edit.safetensors` from
+[`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
+into a **7.43 MiB rank-1 F32 GGUF LoRA** (`tools/make_abliteration_lora.py`) applied to Meta's untouched official
+`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`:
+
+- For each of the 104 edited tensors (`attn_output` and `ffn_down`, layers 0–51):
+  - `lora_b = -s * v` (`ne = [1, 6656]`, `F32`)
+  - `lora_a = v^T @ W` (`ne = [in_dim, 1]`, `F32`)
+- Rank-1 `F32` matches `glimmer-turbo`'s fused `Q4_U + LoRA` kernel (`dst += lora_b * (lora_a * x)`).
+
+```bash
+git clone https://github.com/avinist/glimmer-turbo && cd glimmer-turbo
+pip install numpy                # required once for --abliterate
+./install.sh --abliterate        # builds llama.cpp, downloads base + drafter, generates models/abliteration-r1.gguf
+ABLITERATE=1 ./run.sh            # starts the server with --lora models/abliteration-r1.gguf
+```
+
+Or skip `numpy` and download the prebuilt `abliteration-r1.gguf` directly from
+[`avinist/Muse-Glimmer-1.5-30B-abliterated-glimmer-turbo-lora`](https://huggingface.co/avinist/Muse-Glimmer-1.5-30B-abliterated-glimmer-turbo-lora)
+and run `LORA=/path/to/abliteration-r1.gguf ./run.sh`.
+
+#### Same-GPU apples-to-apples A/B benchmark (`bench/bench.py`, RTX 3090 FE)
+
+Measured on the **exact same GPU** (RTX 3090 Founders Edition, CUDA 12.8, headless server, fresh cold load per run),
+with and without `abliteration-r1.gguf`, alongside the upstream README's 365 W reference runs:
+
+| prompt | stock (365 W) | turbo (365 W) | no-LoRA (230 W) | no-LoRA (365 W) | **+ abliteration-r1 (365 W)** |
+|---|---:|---:|---:|---:|---:|
+| write code | 103 | 176 | 162 | 189 | **176** |
+| edit code | 133 | 253 | 235 | 277 | **281** |
+| explain code | 132 | 230 | 209 | 247 | **266** |
+| math | 165 | 301 | 262 | 309 | **312** |
+| json | 132 | 221 | 193 | 229 | **278** |
+| shell | 104 | 158 | 138 | 163 | **185** |
+| prose | 79 | 133 | 113 | 134 | **133** |
+| advice | 81 | 131 | 116 | 139 | **140** |
+| long context | 156 | 272 | 293 | 356 | **344** |
+| **all tokens / all time** | **113** | **192** | **172** | **204** | **210** |
+| median answer | 128 | 214 | 189 | 227 | **251** |
+| tokens per step | 3.37 | 4.32 | 4.31 | 4.31 | **4.48** |
+| ms per step | 29.8 | 22.5 | 25.1 | 21.1 | **21.3** |
+| reading the long prompt | 1393 | 1710 | 1569 | 1975 | **1936** |
+
+- **The rank-1 F32 LoRA is effectively free:** **`21.3` vs `21.1 ms/step` (`+0.2 ms`, `< 1%`)** and **`1936` vs `1975 tok/s` prefill (`-2.0%`)** on the same card at 365 W.
+- **Drafter acceptance is preserved:** `4.48` vs `4.31` tokens/step (pooled `210` vs `204 tok/s`, median `251` vs `227 tok/s` — within normal sampling variance, slightly higher on this run).
+- **230 W vs 365 W power cap:** capping the same GPU at 230 W drops `no-LoRA` from `204` → `172 tok/s` (`21.1` → `25.1 ms/step`, `1975` → `1569 tok/s` prefill).
 
 ### Run the benchmark
 
